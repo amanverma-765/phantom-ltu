@@ -1,8 +1,8 @@
 package com.navi.phantom.patcher
 
 import co.touchlab.kermit.Logger
-import com.android.tools.build.apkzlib.sign.SigningExtension
-import com.android.tools.build.apkzlib.sign.SigningOptions
+import com.android.apksig.ApkSigner
+import com.android.apksig.ApkVerifier
 import com.android.tools.build.apkzlib.zip.AlignmentRules
 import com.android.tools.build.apkzlib.zip.ZFile
 import com.android.tools.build.apkzlib.zip.ZFileOptions
@@ -186,79 +186,122 @@ class PhantomPatcher(args: Array<String>) {
             }
         }
 
-        apkPaths = expandedApkPaths
+        // Order base APK first while preserving the exact relative order of all splits
+        val orderedPaths = expandedApkPaths.withIndex()
+            .sortedWith(compareBy<IndexedValue<String>> { isLikelySplitApk(File(it.value)) }.thenBy { it.index })
+            .map { it.value }
+        apkPaths = orderedPaths.toMutableList()
 
+        val isMultiApk = apkPaths.size > 1
         val patchedFiles = mutableListOf<File>()
-        val originalNames = mutableMapOf<File, String>()
-        var basePackageName: String? = null
 
         for (apk in apkPaths) {
             val srcApkFile = File(apk).absoluteFile
             val apkFileName = srcApkFile.name
+            val splitEntry = isMultiApk && isLikelySplitApk(srcApkFile)
 
-            val outputFile = File(
-                outputDir,
-                String.format(
-                    Locale.ROOT,
-                    "%s-%d%s",
-                    FilenameUtils.getBaseName(apkFileName),
-                    LSPConfig.instance.VERSION_CODE,
-                    Constants.PATCH_FILE_SUFFIX
-                )
-            ).absoluteFile
+            val outputFile = if (isMultiApk) {
+                File(outputDir, apkFileName).absoluteFile
+            } else {
+                File(
+                    outputDir,
+                    String.format(
+                        Locale.ROOT,
+                        "%s-%d%s",
+                        FilenameUtils.getBaseName(apkFileName),
+                        LSPConfig.instance.VERSION_CODE,
+                        Constants.PATCH_FILE_SUFFIX
+                    )
+                ).absoluteFile
+            }
 
             if (outputFile.exists() && !forceOverwrite) {
                 throw PatchError("$outputPath exists. Use --force to overwrite")
             }
             log.i { "Processing $srcApkFile -> $outputFile" }
 
-            patch(srcApkFile, outputFile)
+            patch(srcApkFile, outputFile, isSplit = splitEntry)
             patchedFiles.add(outputFile)
-            originalNames[outputFile] = apkFileName
-
-            if (basePackageName == null && !apkFileName.startsWith("split_") && !apkFileName.startsWith("config.")) {
-                try {
-                    ZFile.openReadOnly(srcApkFile).use { zf ->
-                        val manifestEntry = zf.get(ANDROID_MANIFEST_XML)
-                        if (manifestEntry != null) {
-                            manifestEntry.open().use { inputStream ->
-                                val parsed = ManifestParser.parseManifestFile(inputStream).getOrNull()
-                                if (parsed?.packageName != null) {
-                                    basePackageName = parsed.packageName
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    log.d { "Could not extract package name: ${e.message}" }
-                }
-            }
         }
 
         if (patchedFiles.size > 1) {
-            val bundleName = basePackageName ?: "bundle"
-            val bundleFile = File(
-                outputDir,
-                String.format(
-                    Locale.ROOT,
-                    "%s-%d%s",
-                    bundleName,
-                    LSPConfig.instance.VERSION_CODE,
-                    Constants.PATCH_BUNDLE_SUFFIX
-                )
-            ).absoluteFile
-
-            log.i { "Creating bundle: ${bundleFile.name}" }
-            for (apkFile in patchedFiles) {
-                val originalName = originalNames[apkFile] ?: apkFile.name
-                log.d { "Adding to bundle: ${apkFile.name} -> $originalName" }
-            }
-
-            ApksBundleHelper.createBundle(patchedFiles, bundleFile, originalNames, true)
-            log.i { "Done. Output bundle: ${bundleFile.absolutePath}" }
+            writeInstallerScripts(outputDir, patchedFiles)
+            log.i { "Done. install-multiple-ready directory: ${outputDir.absolutePath} (${patchedFiles.size} APKs)" }
         } else if (patchedFiles.size == 1) {
             log.i { "Done. Output APK: ${patchedFiles[0].absolutePath}" }
         }
+    }
+
+    private fun isLikelySplitApk(apkFile: File): Boolean {
+        val name = apkFile.name
+        if (name.startsWith("split_") || name.startsWith("config.")) return true
+        return try {
+            ZFile.openReadOnly(apkFile).use { zf ->
+                val manifestEntry = zf.get(ANDROID_MANIFEST_XML) ?: return false
+                manifestEntry.open().use { input ->
+                    ManifestParser.parseManifestFile(input).getOrNull()?.isSplit == true
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun writeInstallerScripts(outputDir: File, apks: List<File>) {
+        val quotedNames = apks.joinToString(" ") { "\"${it.name}\"" }
+
+        val shFile = File(outputDir, "install.sh")
+        shFile.writeText(
+            """
+            |#!/usr/bin/env sh
+            |set -eu
+            |DIR="${'$'}(cd "${'$'}(dirname "${'$'}0")" && pwd)"
+            |cd "${'$'}DIR"
+            |adb install-multiple -r $quotedNames
+            |""".trimMargin(),
+            StandardCharsets.UTF_8
+        )
+        shFile.setExecutable(true, false)
+
+        val batFile = File(outputDir, "install.bat")
+        batFile.writeText(
+            """
+            |@echo off
+            |setlocal
+            |pushd "%~dp0"
+            |adb install-multiple -r $quotedNames
+            |popd
+            |""".trimMargin(),
+            StandardCharsets.UTF_8
+        )
+        log.i { "Generated installer scripts: ${shFile.name}, ${batFile.name}" }
+    }
+
+    private var cachedSigningEntry: KeyStore.PrivateKeyEntry? = null
+
+    @Synchronized
+    private fun getOrLoadSigningEntry(): KeyStore.PrivateKeyEntry {
+        cachedSigningEntry?.let { return it }
+        val keyStore = KeyStore.getInstance("BKS")
+        if (keystoreArgs[0] == null) {
+            log.i { "Loading default keystore..." }
+            val keystoreStream = javaClass.classLoader?.getResourceAsStream("assets/keystore")
+                ?: throw PatchError("Default keystore resource not found")
+            keystoreStream.use { inputStream ->
+                keyStore.load(inputStream, keystoreArgs[1]!!.toCharArray())
+            }
+        } else {
+            log.i { "Loading custom keystore..." }
+            FileInputStream(keystoreArgs[0]!!).use { inputStream ->
+                keyStore.load(inputStream, keystoreArgs[1]!!.toCharArray())
+            }
+        }
+        val entry = keyStore.getEntry(
+            keystoreArgs[2],
+            KeyStore.PasswordProtection(keystoreArgs[3]!!.toCharArray())
+        ) as KeyStore.PrivateKeyEntry
+        cachedSigningEntry = entry
+        return entry
     }
 
     @Throws(PatchError::class, IOException::class)
@@ -282,46 +325,20 @@ class PhantomPatcher(args: Array<String>) {
         val patchedInfo = extractOriginIfPatched(srcApkFile)
         val effectiveSrcFile = patchedInfo?.tempFile ?: srcApkFile
         val previousConfig = patchedInfo?.previousConfig
+        val alignedTempFile = File.createTempFile("phantom-aligned-", ".apk", outputFile.parentFile).apply {
+            delete()
+        }
+        var minSdkForSigning = 28
 
         try {
-            ZFile.openReadWrite(outputFile, Z_FILE_OPTIONS).use { dstZFile ->
-                val srcZFile = dstZFile.addNestedZip({ ORIGINAL_APK_ASSET_PATH }, effectiveSrcFile, false)
+            val signingEntry = try {
+                onProgress?.onProgress("SETUP_SIGNING", "Configuring APK signature")
+                getOrLoadSigningEntry()
+            } catch (e: Exception) {
+                throw PatchError("Failed to load signing key", e)
+            }
 
-                try {
-                    onProgress?.onProgress("SETUP_SIGNING", "Configuring APK signature")
-                    // Use BKS (BouncyCastle KeyStore) format for Android
-                    // The keystore file was created with: keytool -storetype BKS -providerclass org.bouncycastle.jce.provider.BouncyCastleProvider
-                    val keyStore = KeyStore.getInstance("BKS")
-                    if (keystoreArgs[0] == null) {
-                        log.i { "Register apk signer with default keystore..." }
-                        val keystoreStream = javaClass.classLoader?.getResourceAsStream("assets/keystore")
-                            ?: throw PatchError("Default keystore resource not found")
-                        keystoreStream.use { inputStream ->
-                            keyStore.load(inputStream, keystoreArgs[1]!!.toCharArray())
-                        }
-                    } else {
-                        log.i { "Register apk signer with custom keystore..." }
-                        FileInputStream(keystoreArgs[0]!!).use { inputStream ->
-                            keyStore.load(inputStream, keystoreArgs[1]!!.toCharArray())
-                        }
-                    }
-                    val entry = keyStore.getEntry(
-                        keystoreArgs[2],
-                        KeyStore.PasswordProtection(keystoreArgs[3]!!.toCharArray())
-                    ) as KeyStore.PrivateKeyEntry
-
-                    SigningExtension(
-                        SigningOptions.builder()
-                            .setMinSdkVersion(28)
-                            .setV2SigningEnabled(true)
-                            .setCertificates(*entry.certificateChain.filterIsInstance<X509Certificate>().toTypedArray())
-                            .setKey(entry.privateKey)
-                            .build()
-                    ).register(dstZFile)
-                } catch (e: Exception) {
-                    throw PatchError("Failed to register signer", e)
-                }
-
+            ZFile.openReadWrite(alignedTempFile, Z_FILE_OPTIONS).use { dstZFile ->
                 var originalSignature: String? = null
                 if (sigbypassLevel > 0) {
                     onProgress?.onProgress("EXTRACT_SIGNATURE", "For signature bypass")
@@ -333,22 +350,24 @@ class PhantomPatcher(args: Array<String>) {
                     log.d { "Original signature\n$originalSignature" }
                 }
 
-                val manifestEntry = srcZFile.get(ANDROID_MANIFEST_XML)
-                    ?: throw PatchError("Provided file is not a valid apk")
-
                 var appComponentFactory: String?
                 val minSdkVersion: Int
                 val isSplitManifest: Boolean
-                manifestEntry.open().use { inputStream ->
-                    val pair = ManifestParser.parseManifestFile(inputStream)
-                        .getOrElse { throw PatchError("Failed to parse AndroidManifest.xml", it) }
-                    appComponentFactory = pair.appComponentFactory
-                    minSdkVersion = pair.minSdkVersion
-                    isSplitManifest = pair.isSplit
-                    log.d { "original appComponentFactory class: $appComponentFactory" }
-                    log.d { "original minSdkVersion: $minSdkVersion" }
-                    log.d { "isSplitManifest: $isSplitManifest" }
+                ZFile.openReadOnly(effectiveSrcFile).use { peekZFile ->
+                    val peekManifest = peekZFile.get(ANDROID_MANIFEST_XML)
+                        ?: throw PatchError("Provided file is not a valid apk")
+                    peekManifest.open().use { inputStream ->
+                        val pair = ManifestParser.parseManifestFile(inputStream)
+                            .getOrElse { throw PatchError("Failed to parse AndroidManifest.xml", it) }
+                        appComponentFactory = pair.appComponentFactory
+                        minSdkVersion = pair.minSdkVersion
+                        isSplitManifest = pair.isSplit
+                        log.d { "original appComponentFactory class: $appComponentFactory" }
+                        log.d { "original minSdkVersion: $minSdkVersion" }
+                        log.d { "isSplitManifest: $isSplitManifest" }
+                    }
                 }
+                minSdkForSigning = if (minSdkVersion > 0) minSdkVersion else 21
 
                 if (appComponentFactory == null ||
                     appComponentFactory == PROXY_APP_COMPONENT_FACTORY ||
@@ -373,109 +392,163 @@ class PhantomPatcher(args: Array<String>) {
             val skipSplit = isSplitApk && appComponentFactory == null
             if (skipSplit) {
                 log.i { "Packing split apk..." }
+                ZFile.openReadOnly(effectiveSrcFile).use { srcZFile ->
+                    if (effectiveVersionCode != null) {
+                        log.d { "Updating split apk versionCode to $effectiveVersionCode" }
+                        val manifestEntry = srcZFile.get(ANDROID_MANIFEST_XML)
+                            ?: throw PatchError("Provided split file is not a valid apk")
+                        val property = ModificationProperty()
+                        property.addManifestAttribute(AttributeItem(NodeValue.Manifest.VERSION_CODE, effectiveVersionCode))
+                        val os = ByteArrayOutputStream()
+                        ManifestEditor(manifestEntry.open(), os, property).processManifest()
+                        os.flush()
+                        os.close()
+                        dstZFile.add(ANDROID_MANIFEST_XML, ByteArrayInputStream(os.toByteArray()))
+                    }
 
-                if (effectiveVersionCode != null) {
-                    log.d { "Updating split apk versionCode to $effectiveVersionCode" }
-                    val property = ModificationProperty()
-                    property.addManifestAttribute(AttributeItem(NodeValue.Manifest.VERSION_CODE, effectiveVersionCode))
-                    val os = ByteArrayOutputStream()
-                    ManifestEditor(manifestEntry.open(), os, property).processManifest()
-                    os.flush()
-                    os.close()
-                    dstZFile.add(ANDROID_MANIFEST_XML, ByteArrayInputStream(os.toByteArray()))
+                    for (entry in srcZFile.entries()) {
+                        val name = entry.centralDirectoryHeader.name
+                        if (dstZFile.get(name) != null) continue
+                        if (name.startsWith("META-INF") &&
+                            (name.endsWith(".SF") || name.endsWith(".MF") || name.endsWith(".RSA") ||
+                                name.endsWith(".DSA") || name.endsWith(".EC"))
+                        ) {
+                            continue
+                        }
+                        val mayCompress = !name.endsWith(".so", ignoreCase = true) &&
+                            !name.endsWith(".arsc", ignoreCase = true)
+                        entry.open().use { input ->
+                            dstZFile.add(name, input, mayCompress)
+                        }
+                    }
+                    dstZFile.realign()
                 }
+            } else {
+                val srcZFile = dstZFile.addNestedZip({ ORIGINAL_APK_ASSET_PATH }, effectiveSrcFile, false)
+                val manifestEntry = srcZFile.get(ANDROID_MANIFEST_XML)
+                    ?: throw PatchError("Provided file is not a valid apk")
+
+                log.i { "Patching apk..." }
+                onProgress?.onProgress("MODIFY_MANIFEST", "Injecting component factory")
+
+                val normalizedPermissions = addedPermissions.mapNotNull {
+                    val n = normalizePermission(it)
+                    if (n.isNotEmpty()) n else null
+                }.distinct()
+
+                val config = PatchConfig(
+                    debuggable = debuggableFlag,
+                    overrideVersionCode = overrideVersionCode || versionCodeOverride != null,
+                    sigBypassLevel = sigbypassLevel,
+                    originalSignature = originalSignature,
+                    appComponentFactory = appComponentFactory,
+                    managerApkPath = managerApkPath,
+                    addedPermissions = if (normalizedPermissions.isNotEmpty()) normalizedPermissions else null,
+                    versionCodeOverride = effectiveVersionCode,
+                    managerPackageName = managerPackageName
+                )
+                val configBytes = Json.encodeToString(config).toByteArray(StandardCharsets.UTF_8)
+                val metadata = Base64.getEncoder().encodeToString(configBytes)
+
+                try {
+                    ByteArrayInputStream(modifyManifestFile(manifestEntry.open(), metadata, minSdkVersion, effectiveVersionCode, normalizedPermissions)).use { inputStream ->
+                        dstZFile.add(ANDROID_MANIFEST_XML, inputStream)
+                    }
+                } catch (e: Throwable) {
+                    throw PatchError("Error when modifying manifest", e)
+                }
+
+                log.i { "Adding config..." }
+                onProgress?.onProgress("ADD_CONFIG", "Embedding bootstrap configuration")
+                try {
+                    ByteArrayInputStream(configBytes).use { inputStream ->
+                        dstZFile.add(CONFIG_ASSET_PATH, inputStream)
+                    }
+                } catch (e: Throwable) {
+                    throw PatchError("Error when saving config", e)
+                }
+
+                log.i { "Adding metaloader dex..." }
+                onProgress?.onProgress("ADD_METALOADER", "Injecting metaloader.dex")
+                try {
+                    val metaLoaderStream = javaClass.classLoader?.getResourceAsStream(Constants.META_LOADER_DEX_ASSET_PATH)
+                        ?: throw PatchError("Meta loader dex resource not found")
+                    metaLoaderStream.use { inputStream ->
+                        if (!injectDex) {
+                            dstZFile.add("classes.dex", inputStream)
+                        } else {
+                            val dexCount = srcZFile.entries().count { entry ->
+                                val name = entry.centralDirectoryHeader.name
+                                name.startsWith("classes") && name.endsWith(".dex")
+                            } + 1
+                            dstZFile.add("classes$dexCount.dex", inputStream)
+                        }
+                    }
+                } catch (e: Throwable) {
+                    throw PatchError("Error when adding dex", e)
+                }
+
+                log.d { "Creating nested apk link..." }
+                onProgress?.onProgress("CREATE_LINKS", "Linking original APK entries")
 
                 for (entry in srcZFile.entries()) {
                     val name = entry.centralDirectoryHeader.name
                     if (dstZFile.get(name) != null) continue
-                    if (name.startsWith("META-INF") && (name.endsWith(".SF") || name.endsWith(".MF") || name.endsWith(".RSA"))) {
-                        continue
-                    }
-                    srcZFile.addFileLink(name, name)
-                }
-                return
-            }
-
-            log.i { "Patching apk..." }
-            onProgress?.onProgress("MODIFY_MANIFEST", "Injecting component factory")
-
-            val normalizedPermissions = addedPermissions.mapNotNull {
-                val n = normalizePermission(it)
-                if (n.isNotEmpty()) n else null
-            }.distinct()
-
-            val config = PatchConfig(
-                debuggable = debuggableFlag,
-                overrideVersionCode = overrideVersionCode || versionCodeOverride != null,
-                sigBypassLevel = sigbypassLevel,
-                originalSignature = originalSignature,
-                appComponentFactory = appComponentFactory,
-                managerApkPath = managerApkPath,
-                addedPermissions = if (normalizedPermissions.isNotEmpty()) normalizedPermissions else null,
-                versionCodeOverride = effectiveVersionCode,
-                managerPackageName = managerPackageName
-            )
-            val configBytes = Json.encodeToString(config).toByteArray(StandardCharsets.UTF_8)
-            val metadata = Base64.getEncoder().encodeToString(configBytes)
-
-            try {
-                ByteArrayInputStream(modifyManifestFile(manifestEntry.open(), metadata, minSdkVersion, effectiveVersionCode, normalizedPermissions)).use { inputStream ->
-                    dstZFile.add(ANDROID_MANIFEST_XML, inputStream)
-                }
-            } catch (e: Throwable) {
-                throw PatchError("Error when modifying manifest", e)
-            }
-
-            log.i { "Adding config..." }
-            onProgress?.onProgress("ADD_CONFIG", "Embedding bootstrap configuration")
-            try {
-                ByteArrayInputStream(configBytes).use { inputStream ->
-                    dstZFile.add(CONFIG_ASSET_PATH, inputStream)
-                }
-            } catch (e: Throwable) {
-                throw PatchError("Error when saving config", e)
-            }
-
-            log.i { "Adding metaloader dex..." }
-            onProgress?.onProgress("ADD_METALOADER", "Injecting metaloader.dex")
-            try {
-                val metaLoaderStream = javaClass.classLoader?.getResourceAsStream(Constants.META_LOADER_DEX_ASSET_PATH)
-                    ?: throw PatchError("Meta loader dex resource not found")
-                metaLoaderStream.use { inputStream ->
-                    if (!injectDex) {
-                        dstZFile.add("classes.dex", inputStream)
+                    if (!injectDex && name.startsWith("classes") && name.endsWith(".dex")) continue
+                    if (name == "AndroidManifest.xml") continue
+                    if (name.startsWith("META-INF") &&
+                        (name.endsWith(".SF") || name.endsWith(".MF") || name.endsWith(".RSA") ||
+                            name.endsWith(".DSA") || name.endsWith(".EC"))
+                    ) continue
+                    if (name.endsWith(".so", ignoreCase = true)) {
+                        entry.open().use { input ->
+                            dstZFile.add(name, input, false)
+                        }
                     } else {
-                        val dexCount = srcZFile.entries().count { entry ->
-                            val name = entry.centralDirectoryHeader.name
-                            name.startsWith("classes") && name.endsWith(".dex")
-                        } + 1
-                        dstZFile.add("classes$dexCount.dex", inputStream)
+                        srcZFile.addFileLink(name, name)
                     }
                 }
-            } catch (e: Throwable) {
-                throw PatchError("Error when adding dex", e)
+
+                dstZFile.realign()
             }
 
-            log.d { "Creating nested apk link..." }
-            onProgress?.onProgress("CREATE_LINKS", "Linking original APK entries")
-
-            for (entry in srcZFile.entries()) {
-                val name = entry.centralDirectoryHeader.name
-                if (dstZFile.get(name) != null) continue
-                if (!injectDex && name.startsWith("classes") && name.endsWith(".dex")) continue
-                if (name == "AndroidManifest.xml") continue
-                if (name.startsWith("META-INF") && (name.endsWith(".SF") || name.endsWith(".MF") || name.endsWith(".RSA"))) continue
-                srcZFile.addFileLink(name, name)
+            log.i { "Writing aligned apk..." }
+            onProgress?.onProgress("WRITE_APK", "Finalizing aligned APK")
             }
 
-            dstZFile.realign()
+            // Sign after zipalign (realign) with v2 + v3 using the single shared key
+            val signerConfig = ApkSigner.SignerConfig.Builder(
+                "phantom",
+                signingEntry.privateKey,
+                signingEntry.certificateChain.filterIsInstance<X509Certificate>()
+            ).build()
 
-                log.i { "Writing apk..." }
-                onProgress?.onProgress("WRITE_APK", "Finalizing bootstrapped APK")
+            ApkSigner.Builder(listOf(signerConfig))
+                .setInputApk(alignedTempFile)
+                .setOutputApk(outputFile)
+                .setMinSdkVersion(minSdkForSigning)
+                .setV1SigningEnabled(minSdkForSigning < 24)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .build()
+                .sign()
+
+            val verifyResult = ApkVerifier.Builder(outputFile)
+                .setMinCheckedPlatformVersion(minSdkForSigning)
+                .build()
+                .verify()
+            if (!verifyResult.isVerified || !verifyResult.isVerifiedUsingV2Scheme || !verifyResult.isVerifiedUsingV3Scheme) {
+                throw PatchError(
+                    "APK signature verification failed for ${outputFile.name}: " +
+                        "verified=${verifyResult.isVerified}, v2=${verifyResult.isVerifiedUsingV2Scheme}, " +
+                        "v3=${verifyResult.isVerifiedUsingV3Scheme}, errors=${verifyResult.errors}"
+                )
             }
+
             onProgress?.onProgress("COMPLETE", outputFile.name)
-            log.i { "Done. Output APK: ${outputFile.absolutePath}" }
+            log.i { "Done. Output APK (v2+v3 verified): ${outputFile.absolutePath}" }
         } finally {
+            alignedTempFile.delete()
             patchedInfo?.tempFile?.delete()
         }
     }
@@ -492,9 +565,6 @@ class PhantomPatcher(args: Array<String>) {
 
         if (targetVersionCode != null) {
             property.addManifestAttribute(AttributeItem(NodeValue.Manifest.VERSION_CODE, targetVersionCode))
-        }
-        if (minSdkVersion < 28) {
-            property.addUsesSdkAttribute(AttributeItem(NodeValue.UsesSDK.MIN_SDK_VERSION, 28))
         }
         property.addApplicationAttribute(AttributeItem(NodeValue.Application.DEBUGGABLE, debuggableFlag))
         property.addApplicationAttribute(AttributeItem("appComponentFactory", PROXY_APP_COMPONENT_FACTORY))

@@ -19,6 +19,8 @@
 
 #include <jni.h>
 
+#include "../../cpp/integrity_ssl_hook.h"
+#include "../../cpp/maps_filter.h"
 #include "../src/config_impl.h"
 #include "../src/patch_loader.h"
 
@@ -29,6 +31,8 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     }
     lspd::PatchLoader::Init();
     lspd::ConfigImpl::Init();
+    lspd::InstallMapsFilter();
+    lspd::InstallIntegritySslHook();
     lspd::PatchLoader::GetInstance()->Load(env);
     return JNI_VERSION_1_6;
 }

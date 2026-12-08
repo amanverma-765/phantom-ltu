@@ -3,9 +3,11 @@ package com.navi.phantom.loader
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.InstallSourceInfo
+import android.content.pm.PackageInstaller
 import android.os.Build
 import co.touchlab.kermit.Logger
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 
 /**
@@ -23,7 +25,9 @@ object InstallerBypass {
         hookGetInstallerPackageName(packageName)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             hookGetInstallSourceInfo(packageName)
+            hookInstallSourceInfoGetters()
         }
+        hookPackageInstallerSessionInfo(packageName)
     }
 
     @Suppress("DEPRECATION")
@@ -64,6 +68,76 @@ object InstallerBypass {
             log.d { "Hooked getInstallSourceInfo" }
         } catch (t: Throwable) {
             log.w(t) { "Failed to hook getInstallSourceInfo" }
+        }
+    }
+
+    private fun hookInstallSourceInfoGetters() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val infoClass = InstallSourceInfo::class.java
+        for (methodName in arrayOf("getInitiatingPackageName", "getOriginatingPackageName", "getInstallingPackageName")) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                    infoClass,
+                    methodName,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam<*>) {
+                            param.result = PLAY_STORE
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                log.d { "InstallSourceInfo.$methodName hook skipped: ${t.message}" }
+            }
+        }
+    }
+
+    private fun hookPackageInstallerSessionInfo(packageName: String) {
+        try {
+            val sessionInfoClass = PackageInstaller.SessionInfo::class.java
+            XposedHelpers.findAndHookMethod(
+                sessionInfoClass,
+                "getInstallerPackageName",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam<*>) {
+                        val session = param.thisObject as? PackageInstaller.SessionInfo ?: return
+                        if (session.appPackageName == packageName) {
+                            param.result = PLAY_STORE
+                        }
+                    }
+                }
+            )
+            log.d { "Hooked PackageInstaller.SessionInfo.getInstallerPackageName" }
+        } catch (t: Throwable) {
+            log.w(t) { "Failed to hook PackageInstaller.SessionInfo.getInstallerPackageName" }
+        }
+
+        try {
+            val installerClass = PackageInstaller::class.java
+            for (methodName in arrayOf("getAllSessions", "getMySessions", "getSessionInfo")) {
+                XposedBridge.hookAllMethods(
+                    installerClass,
+                    methodName,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam<*>) {
+                            when (val res = param.result) {
+                                is PackageInstaller.SessionInfo -> sanitizeSessionInfo(res, packageName)
+                                is List<*> -> res.filterIsInstance<PackageInstaller.SessionInfo>()
+                                    .forEach { sanitizeSessionInfo(it, packageName) }
+                            }
+                        }
+                    }
+                )
+            }
+            log.d { "Hooked PackageInstaller session query methods" }
+        } catch (t: Throwable) {
+            log.d { "PackageInstaller session query hooks skipped: ${t.message}" }
+        }
+    }
+
+    private fun sanitizeSessionInfo(info: PackageInstaller.SessionInfo, packageName: String) {
+        if (info.appPackageName != packageName) return
+        runCatching {
+            XposedHelpers.setObjectField(info, "installerPackageName", PLAY_STORE)
         }
     }
 

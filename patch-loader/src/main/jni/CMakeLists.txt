@@ -6,12 +6,17 @@ add_subdirectory(${CORE_ROOT} core)
 
 aux_source_directory(src SRC_LIST)
 aux_source_directory(src/jni SRC_LIST)
-set(SRC_LIST ${SRC_LIST} api/patch_main.cpp)
+set(CPP_SRC_LIST
+    ../cpp/maps_filter.cpp
+    ../cpp/integrity_ssl_hook.cpp
+)
+set(SRC_LIST ${SRC_LIST} ${CPP_SRC_LIST} api/patch_main.cpp)
 
 add_library(${PROJECT_NAME} SHARED ${SRC_LIST})
 
 target_include_directories(${PROJECT_NAME} PUBLIC include)
 target_include_directories(${PROJECT_NAME} PRIVATE src)
+target_include_directories(${PROJECT_NAME} PRIVATE ../cpp)
 # Add core's private src directory for native_api.h access
 target_include_directories(${PROJECT_NAME} PRIVATE ${CORE_ROOT}/src)
 

@@ -58,8 +58,15 @@ object SigBypass {
         return replacement
     }
 
-    private fun replaceSignature(context: Context, packageInfo: PackageInfo) {
-        val hasSignature = (!packageInfo.signatures.isNullOrEmpty()) || packageInfo.signingInfo != null
+    private fun replaceSignature(context: Context, packageInfo: PackageInfo, flags: Long = 0L) {
+        val wantSignatures = (flags and PackageManager.GET_SIGNATURES.toLong()) != 0L
+        val wantSigningCerts = android.os.Build.VERSION.SDK_INT >= 28 &&
+            (flags and PackageManager.GET_SIGNING_CERTIFICATES.toLong()) != 0L
+
+        val hasSignature = (!packageInfo.signatures.isNullOrEmpty()) ||
+            packageInfo.signingInfo != null ||
+            wantSignatures ||
+            wantSigningCerts
         if (!hasSignature) return
 
         val packageName = packageInfo.packageName
@@ -73,6 +80,8 @@ object SigBypass {
             for (i in sigs.indices) {
                 sigs[i] = original
             }
+        } else if (wantSignatures) {
+            packageInfo.signatures = arrayOf(original)
         }
 
         val signingInfo = packageInfo.signingInfo
@@ -230,12 +239,29 @@ object SigBypass {
             XposedBridge.hookAllMethods(apm, "getPackageInfo", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam<*>) {
                     val info = param.result as? PackageInfo ?: return
-                    replaceSignature(context, info)
+                    val flags = extractFlags(param.args)
+                    replaceSignature(context, info, flags)
                 }
             })
         } catch (t: Throwable) {
             log.d { "hookApplicationPackageManager skipped: ${t.message}" }
         }
+    }
+
+    private fun extractFlags(args: Array<out Any?>?): Long {
+        if (args == null) return 0L
+        for (arg in args) {
+            when (arg) {
+                is Int -> return arg.toLong()
+                is Long -> return arg
+                else -> if (arg != null && arg.javaClass.name == "android.content.pm.PackageManager\$PackageInfoFlags") {
+                    runCatching {
+                        return XposedHelpers.callMethod(arg, "getValue") as Long
+                    }
+                }
+            }
+        }
+        return 0L
     }
 
     /**
@@ -368,13 +394,16 @@ object SigBypass {
             hookSigningCertificateCheck(context)
             hookCheckSignatures(context)
         }
-        if (sigBypassLevel >= Constants.SIGBYPASS_LV_PM_OPENAT) {
+        // Enable libc stat/open/openat redirection on sourceDir at every sigBypassLevel
+        runCatching {
             val cacheApkPath = ZipFile(context.packageResourcePath).use { sourceFile ->
                 val entry = sourceFile.getEntry(ORIGINAL_APK_ASSET_PATH)
                     ?: throw IOException("Original APK asset not found in patched APK")
                 "${context.cacheDir}/phantom/origin/${entry.crc}.apk"
             }
             org.lsposed.lspd.nativebridge.SigBypass.enableOpenatHook(context.packageResourcePath, cacheApkPath)
+        }.onFailure { t ->
+            log.w(t) { "enableOpenatHook failed at sigBypassLevel=$sigBypassLevel" }
         }
         if (sigBypassLevel >= Constants.SIGBYPASS_LV_PM_OPENAT_SVC) {
             // Reuses the apk paths enableOpenatHook just recorded; must run after it

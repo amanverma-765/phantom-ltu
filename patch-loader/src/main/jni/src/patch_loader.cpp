@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <cstring>
 
+#include "../../cpp/integrity_ssl_hook.h"
 #include "art/runtime/jit/profile_saver.h"
 #include "art/runtime/oat_file_manager.h"
 #include "elf_util.h"
@@ -148,6 +149,7 @@ namespace lspd {
     void PatchLoader::InitHooks(JNIEnv *env) {
         Context::InitHooks(env);
         RegisterBypass(env);
+        RegisterIntegrityHook(env);
     }
 
     void PatchLoader::SetupEntryClass(JNIEnv *env) {

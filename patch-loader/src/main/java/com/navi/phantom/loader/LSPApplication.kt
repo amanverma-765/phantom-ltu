@@ -6,15 +6,23 @@ import android.app.ActivityThread
 import android.app.LoadedApk
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.res.CompatibilityInfo
 import android.os.Build
 import android.os.RemoteException
 import android.system.Os
 import co.touchlab.kermit.Logger
+import com.navi.phantom.loader.hooks.AppSecurityBypass
+import com.navi.phantom.loader.hooks.IntegrityHook
+import com.navi.phantom.loader.hooks.PackageFilter
+import com.navi.phantom.loader.hooks.StackScrubber
+import com.navi.phantom.loader.hooks.TalsecBypass
 import com.navi.phantom.loader.util.FileUtils
 import com.navi.phantom.service.RemoteApplicationService
 import com.navi.phantom.shared.Constants.CONFIG_ASSET_PATH
 import com.navi.phantom.shared.Constants.ORIGINAL_APK_ASSET_PATH
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import hidden.HiddenApiBridge
 import org.json.JSONObject
@@ -98,10 +106,13 @@ object LSPApplication {
             InstallerBypass.apply(context)
         }
 
-        // 5. Hide Xposed framework classes and bypass PairIP / Poshan integrity checks
+        // 5. Hide Xposed framework classes, stack/classpath artifacts, manager packages, and appComponentFactory
         PairIpBypass.apply(stubLoadedApk.classLoader)
         PoshanBypass.apply(stubLoadedApk.classLoader)
         XposedHidingBypass.apply(stubLoadedApk.classLoader)
+        StackScrubber.apply()
+        PackageFilter.apply(config.optString("managerPackageName").takeIf { it.isNotEmpty() })
+        hideAppComponentFactory(context)
 
         // 6. Location spoofing hooks
         LocationManagerHook.apply()
@@ -125,6 +136,14 @@ object LSPApplication {
             PoshanBypass.apply(appClassLoader)
             XposedHidingBypass.apply(appClassLoader)
             FusedLocationHook.apply(appClassLoader)
+            FlutterBridgeHook.apply(appClassLoader)
+            TalsecBypass.apply(appClassLoader)
+            AppSecurityBypass.apply(context, appClassLoader, originalSig)
+            IntegrityHook.apply(
+                context,
+                appClassLoader,
+                config.optString("integrityMode").takeIf { it.isNotEmpty() }
+            )
         }
 
         log.i { "Phantom bootstrap completed" }
@@ -292,6 +311,33 @@ object LSPApplication {
             }.onFailure { e ->
                 log.e(e) { "Failed to disable profile file ${curProfileFile.absolutePath}" }
             }
+        }
+    }
+
+    private fun hideAppComponentFactory(context: Context) {
+        val packageName = context.packageName
+        val originalFactory = config.optString("appComponentFactory").takeIf { it.isNotEmpty() }
+        try {
+            val apm = Class.forName("android.app.ApplicationPackageManager")
+            XposedBridge.hookAllMethods(apm, "getApplicationInfo", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam<*>) {
+                    val info = param.result as? ApplicationInfo ?: return
+                    if (info.packageName == packageName) {
+                        info.appComponentFactory = originalFactory
+                    }
+                }
+            })
+            XposedBridge.hookAllMethods(apm, "getPackageInfo", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam<*>) {
+                    val pkgInfo = param.result as? PackageInfo ?: return
+                    if (pkgInfo.packageName == packageName) {
+                        pkgInfo.applicationInfo?.appComponentFactory = originalFactory
+                    }
+                }
+            })
+            log.d { "Hid ApplicationInfo.appComponentFactory for $packageName" }
+        } catch (t: Throwable) {
+            log.w(t) { "Failed to hook ApplicationPackageManager for appComponentFactory" }
         }
     }
 

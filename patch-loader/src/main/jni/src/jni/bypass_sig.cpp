@@ -39,21 +39,82 @@ std::unique_ptr<const SandHook::ElfImg> &GetC(bool release = false) {
     return kImg;
 }
 
-// Level 2: redirect the app reading its own installed apk to the stored original, so a signature
-// check recovers the original signer. Covers every libc file entry point, since open/openat/creat/
-// fopen/... all funnel to __openat, which we hook by its prologue.
+inline const char *maybeRedirect(const char *pathname) {
+    if (pathname != nullptr && !apkPath.empty() && pathname == apkPath) {
+        LOGD("Redirect libc path from %s to %s", pathname, redirectPath.c_str());
+        return redirectPath.c_str();
+    }
+    return pathname;
+}
+
+// Level 2 / every sigBypassLevel: redirect the app reading or stat'ing its own installed apk
+// to the stored original, so signature and size/inode checks recover the original APK.
 inline static auto __openat_ =
     "__openat"_sym.hook->*[]<lsplant::Backup auto backup>(int fd, const char *pathname, int flag,
                                                           int mode) static -> int {
-    if (pathname == nullptr) return backup(fd, pathname, flag, mode);
-    if (pathname == apkPath) {
-        LOGD("Redirect openat from %s to %s", pathname, redirectPath.c_str());
-        return backup(fd, redirectPath.c_str(), flag, mode);
-    }
-    return backup(fd, pathname, flag, mode);
+    return backup(fd, maybeRedirect(pathname), flag, mode);
 };
 
-bool HookOpenat(const lsplant::HookHandler &handler) { return handler(__openat_); }
+inline static auto open_ =
+    "open"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname, int flag,
+                                                      int mode) static -> int {
+    return backup(maybeRedirect(pathname), flag, mode);
+};
+
+inline static auto open64_ =
+    "open64"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname, int flag,
+                                                        int mode) static -> int {
+    return backup(maybeRedirect(pathname), flag, mode);
+};
+
+inline static auto fstatat_ =
+    "fstatat"_sym.hook->*[]<lsplant::Backup auto backup>(int dirfd, const char *pathname,
+                                                         void *statbuf, int flags) static -> int {
+    return backup(dirfd, maybeRedirect(pathname), statbuf, flags);
+};
+
+inline static auto fstatat64_ =
+    "fstatat64"_sym.hook->*[]<lsplant::Backup auto backup>(int dirfd, const char *pathname,
+                                                           void *statbuf, int flags) static -> int {
+    return backup(dirfd, maybeRedirect(pathname), statbuf, flags);
+};
+
+inline static auto stat_ =
+    "stat"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname,
+                                                      void *statbuf) static -> int {
+    return backup(maybeRedirect(pathname), statbuf);
+};
+
+inline static auto stat64_ =
+    "stat64"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname,
+                                                        void *statbuf) static -> int {
+    return backup(maybeRedirect(pathname), statbuf);
+};
+
+inline static auto lstat_ =
+    "lstat"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname,
+                                                       void *statbuf) static -> int {
+    return backup(maybeRedirect(pathname), statbuf);
+};
+
+inline static auto lstat64_ =
+    "lstat64"_sym.hook->*[]<lsplant::Backup auto backup>(const char *pathname,
+                                                         void *statbuf) static -> int {
+    return backup(maybeRedirect(pathname), statbuf);
+};
+
+bool HookOpenat(const lsplant::HookHandler &handler) {
+    bool ok = handler(__openat_);
+    handler(open_);
+    handler(open64_);
+    handler(fstatat_);
+    handler(fstatat64_);
+    handler(stat_);
+    handler(stat64_);
+    handler(lstat_);
+    handler(lstat64_);
+    return ok;
+}
 
 // ---- Level 3: raw-`svc` apk-read redirect --------------------------------------------------------
 //
@@ -82,6 +143,12 @@ bool isPathSyscall(long nr) {
         case __NR_openat:
 #ifdef __NR_openat2
         case __NR_openat2:
+#endif
+#ifdef __NR_newfstatat
+        case __NR_newfstatat:
+#endif
+#ifdef __NR_faccessat
+        case __NR_faccessat:
 #endif
             return true;
         default:
